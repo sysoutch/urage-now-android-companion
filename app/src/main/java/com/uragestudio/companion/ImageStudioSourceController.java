@@ -3,6 +3,7 @@ package com.uragestudio.companion;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.CheckBox;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.content.Context;
@@ -16,14 +17,20 @@ import org.json.JSONObject;
 /** Owns Image Studio source selection, camera capture, and source-aware LLM actions. */
 final class ImageStudioSourceController {
     private static final String SOURCE_SELECTION = "imageStudioSourceSelection";
+    private static final String RETAIN_SOURCE_IMAGES = "imageStudioRetainSourceImages";
+    private static final String STRIP_CAPTURED_SOURCE_METADATA = "imageStudioStripCapturedSourceMetadata";
     private final MediaStudioSupport support;
     private final SharedPreferences preferences;
     private final List<MediaItem> available = new ArrayList<>();
     private final List<MediaItem> selected = new ArrayList<>();
+    private boolean retainSourceImages;
+    private boolean stripCapturedSourceMetadata;
 
     ImageStudioSourceController(MediaStudioSupport support) {
         this.support = support;
         preferences = support.activity.getSharedPreferences("workflow_workspace", Context.MODE_PRIVATE);
+        retainSourceImages = preferences.getBoolean(RETAIN_SOURCE_IMAGES, false);
+        stripCapturedSourceMetadata = preferences.getBoolean(STRIP_CAPTURED_SOURCE_METADATA, true);
         restoreSelection();
     }
 
@@ -63,9 +70,42 @@ final class ImageStudioSourceController {
         sourceContent.addView(load, support.layout());
 
         TextView summary = support.result("No source images selected.");
+        Button chooseDeviceImage = support.button("Upload Image From Device");
+        chooseDeviceImage.setOnClickListener(ignored ->
+            support.pickImageSource(
+                stripCapturedSourceMetadata,
+                item -> add(item, summary)
+            )
+        );
+        sourceContent.addView(chooseDeviceImage, support.layout());
         sourceContent.addView(summary, support.layout());
         render(summary);
 
+        CheckBox retainSources = support.checkBox("Keep source images linked with the generated result on dashboard", retainSourceImages);
+        retainSources.setOnCheckedChangeListener((button, checked) -> {
+            retainSourceImages = checked;
+            preferences.edit().putBoolean(RETAIN_SOURCE_IMAGES, checked).apply();
+        });
+        sourceContent.addView(retainSources, support.layout());
+
+        CheckBox stripMetadata = support.checkBox("Recreate captured source images before upload (removes metadata)", stripCapturedSourceMetadata);
+        stripMetadata.setOnCheckedChangeListener((button, checked) -> {
+            stripCapturedSourceMetadata = checked;
+            preferences.edit().putBoolean(STRIP_CAPTURED_SOURCE_METADATA, checked).apply();
+        });
+        sourceContent.addView(stripMetadata, support.layout());
+        sourceContent.addView(support.ui.field(
+            "Direction",
+            "Optional guidance used only by Interpret Whole and Interpret Parts; it never changes image generation.",
+            interpretationDirection
+        ), support.layout());
+
+        Spinner interpretationStyle = support.choice(List.of("Separate prompts (default)", "Combine into one prompt"), 0);
+        sourceContent.addView(support.ui.field(
+            "Multiple sources",
+            "By default LazyDev returns one prompt per source. Choose combine only when the images should become one scene.",
+            interpretationStyle
+        ), support.layout());
         Button add = support.button("Add Selected Source");
         add.setOnClickListener(ignored -> {
             int position = source.getSelectedItemPosition();
@@ -81,7 +121,7 @@ final class ImageStudioSourceController {
         Button back = support.button("Capture Back Camera");
         back.setOnClickListener(ignored ->
             support.captureImage(
-                false,
+                false, stripCapturedSourceMetadata,
                 item -> add(item, summary)
             )
         );
@@ -90,7 +130,7 @@ final class ImageStudioSourceController {
         Button front = support.button("Capture Front Camera");
         front.setOnClickListener(ignored ->
             support.captureImage(
-                true,
+                true, stripCapturedSourceMetadata,
                 item -> add(item, summary)
             )
         );
@@ -107,31 +147,24 @@ final class ImageStudioSourceController {
         sourceContent.addView(clear, support.layout());
 
         LinearLayout interpret = new LinearLayout(support.activity);
+        TextView interpretationFeedback = support.result("");
+        interpretationFeedback.setVisibility(android.view.View.GONE);
 
         Button whole = support.button("Interpret Whole");
-        whole.setOnClickListener(ignored ->
-            support.interpretImages(
-                selected,
-                "whole",
-                interpretationDirection.getText().toString(),
-                text -> applyInterpretedPrompt(prompt, text)
-            )
-        );
         interpret.addView(whole, support.ui.weighted());
 
         Button parts = support.button("Interpret Parts");
-        parts.setOnClickListener(ignored ->
-            support.interpretImages(
-                selected,
-                "parts",
-                interpretationDirection.getText().toString(),
-                text -> applyInterpretedPrompt(prompt, text)
-            )
-        );
         interpret.addView(parts, support.ui.weighted());
 
-        // Interpret Parts is the last control in the foldout.
+        whole.setOnClickListener(ignored -> startInterpretation(
+            whole, parts, interpretationFeedback, prompt, interpretationDirection, interpretationStyle, "whole"
+        ));
+        parts.setOnClickListener(ignored -> startInterpretation(
+            whole, parts, interpretationFeedback, prompt, interpretationDirection, interpretationStyle, "parts"
+        ));
+
         sourceContent.addView(interpret, support.layout());
+        sourceContent.addView(interpretationFeedback, support.layout());
 
         sourceHeader.setOnClickListener(view -> {
             boolean expanded =
@@ -184,6 +217,36 @@ final class ImageStudioSourceController {
         panel.addView(improve, support.layout());
     }
 
+    private void startInterpretation(
+        Button whole, Button parts, TextView feedback, EditText prompt,
+        EditText direction, Spinner interpretationStyle, String mode
+    ) {
+        whole.setEnabled(false);
+        parts.setEnabled(false);
+        feedback.setText("Interpreting source image…");
+        feedback.setTextColor(support.ui.textMutedColor());
+        feedback.setVisibility(android.view.View.VISIBLE);
+        support.interpretImages(
+            selected,
+            mode,
+            direction.getText().toString(),
+            interpretationStyle.getSelectedItemPosition() == 1,
+            text -> {
+                applyInterpretedPrompt(prompt, text);
+                feedback.setText("Prompt updated from source image.");
+                feedback.setTextColor(support.ui.textMutedColor());
+            },
+            error -> {
+                feedback.setText(error);
+                feedback.setTextColor(support.ui.dangerColor());
+            },
+            () -> {
+                whole.setEnabled(true);
+                parts.setEnabled(true);
+            }
+        );
+    }
+
     /** Applies the correlated bot prompt event to the visible Image Studio composer. */
     private void applyInterpretedPrompt(
         EditText prompt,
@@ -218,6 +281,23 @@ final class ImageStudioSourceController {
         }
 
         render(summary);
+    }
+
+    void appendGenerationOptions(JSONObject job) throws Exception {
+        JSONArray sources = new JSONArray();
+        for (MediaItem source : selected) {
+            if (source == null || source.id().isBlank() || source.fileName().isBlank()) continue;
+            sources.put(new JSONObject()
+                .put("id", source.id())
+                .put("fileName", source.fileName())
+                .put("source", source.source()));
+        }
+        if (sources.length() > 0) job.put("sourceImages", sources);
+        if (retainSourceImages) job.put("retainSourceImages", true);
+    }
+
+    boolean shouldStripCapturedSourceMetadata() {
+        return stripCapturedSourceMetadata;
     }
 
     private void render(TextView summary) {

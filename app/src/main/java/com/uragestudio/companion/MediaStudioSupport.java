@@ -39,7 +39,7 @@ final class MediaStudioSupport {
         Activity activity, ExecutorService executor, Handler main,
         Supplier<DashboardApi> dashboardApi, Supplier<MatrixSdkRelayClient> matrixRelay,
         Supplier<String> route, Consumer<String> status, Consumer<Exception> errors,
-        Runnable refreshGallery, CameraCaptureController camera, Consumer<MediaItem> generateModelFromImage
+        Runnable refreshGallery, CameraCaptureController camera, ImagePickerController imagePicker, Consumer<MediaItem> generateModelFromImage
     ) {
         this.activity = activity;
         this.executor = executor;
@@ -52,7 +52,7 @@ final class MediaStudioSupport {
         ui = new MobileUiKit(activity);
         presets = new PromptPresetUi(activity, ui, status);
         sourceImages = new StudioSourceImageActions(
-            activity, executor, main, dashboardApi, matrixRelay, this::usesMatrix, status, camera
+            activity, executor, main, dashboardApi, matrixRelay, this::usesMatrix, status, camera, imagePicker
         );
         results = new StudioWorkflowResultPresenter(
             activity, main,
@@ -62,11 +62,22 @@ final class MediaStudioSupport {
     }
 
     void captureImage(boolean frontFacing, Consumer<MediaItem> onCaptured) {
-        sourceImages.capture(frontFacing, onCaptured);
+        sourceImages.capture(frontFacing, onCaptured, true);
     }
 
-    void interpretImages(List<MediaItem> images, String mode, String currentPrompt, Consumer<String> onPrompt) {
-        sourceImages.interpret(images, mode, currentPrompt, onPrompt);
+    void captureImage(boolean frontFacing, boolean stripMetadata, Consumer<MediaItem> onCaptured) {
+        sourceImages.capture(frontFacing, onCaptured, stripMetadata);
+    }
+    void pickImageSource(boolean stripMetadata, Consumer<MediaItem> onPicked) {
+        sourceImages.pickImage(stripMetadata, onPicked);
+    }
+
+
+    void interpretImages(
+        List<MediaItem> images, String mode, String currentPrompt, boolean combineSources,
+        Consumer<String> onPrompt, Consumer<String> onError, Runnable onFinished
+    ) {
+        sourceImages.interpret(images, mode, currentPrompt, combineSources, onPrompt, onError, onFinished);
     }
 
     void improvePrompt(String prompt, String negativePrompt, String instructions, Consumer<String> onPrompt) {

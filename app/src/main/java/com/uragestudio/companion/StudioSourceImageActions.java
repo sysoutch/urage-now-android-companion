@@ -2,8 +2,11 @@ package com.uragestudio.companion;
 
 import android.app.Activity;
 import android.widget.Button;
+import android.content.Intent;
+import android.net.Uri;
 import android.widget.Spinner;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -21,10 +24,11 @@ final class StudioSourceImageActions {
     private final Consumer<String> status;
     private final CameraCaptureController camera;
 
+    private final ImagePickerController imagePicker;
     StudioSourceImageActions(
         Activity activity, ExecutorService executor, android.os.Handler main,
         Supplier<DashboardApi> dashboardApi, Supplier<MatrixSdkRelayClient> matrixRelay,
-        Supplier<Boolean> usesMatrix, Consumer<String> status, CameraCaptureController camera
+        Supplier<Boolean> usesMatrix, Consumer<String> status, CameraCaptureController camera, ImagePickerController imagePicker
     ) {
         this.activity = activity;
         this.executor = executor;
@@ -34,9 +38,9 @@ final class StudioSourceImageActions {
         this.usesMatrix = usesMatrix;
         this.status = status;
         this.camera = camera;
+        this.imagePicker = imagePicker;
     }
-
-    void capture(boolean frontFacing, Consumer<MediaItem> onCaptured) {
+    void capture(boolean frontFacing, Consumer<MediaItem> onCaptured, boolean stripMetadata) {
         if (usesMatrix.get()) {
             if (matrixRelay.get() == null) {
                 status.accept("Configure the Matrix Internet connection before capturing a source image.");
@@ -56,7 +60,7 @@ final class StudioSourceImageActions {
                 executor.execute(() -> {
                     try {
                         String fileName = AndroidMediaStore.queryDisplayName(activity.getContentResolver(), uri);
-                        MediaItem item = api.upload(activity.getContentResolver(), uri, "image", fileName, "image/jpeg");
+                        MediaItem item = api.uploadImage(activity.getContentResolver(), uri, fileName, "image/jpeg", stripMetadata);
                         main.post(() -> {
                             onCaptured.accept(item);
                             status.accept("Captured image imported.");
@@ -71,48 +75,98 @@ final class StudioSourceImageActions {
         }
     }
 
-    void interpret(List<MediaItem> images, String mode, String currentPrompt, Consumer<String> onPrompt) {
+    void pickImage(boolean stripMetadata, Consumer<MediaItem> onPicked) {
+        imagePicker.pick(uri -> {
+            try {
+                activity.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {}
+            String fileName = AndroidMediaStore.queryDisplayName(activity.getContentResolver(), uri);
+            if (usesMatrix.get()) {
+                MediaItem item = new MediaItem(
+                    "local-" + System.currentTimeMillis(), "image", fileName, fileName,
+                    Long.toString(System.currentTimeMillis()), uri.toString(), uri.toString(), "local", -1
+                );
+                onPicked.accept(item);
+                status.accept("Selected image ready for encrypted Matrix upload.");
+                return;
+            }
+            DashboardApi api = dashboardApi.get();
+            if (api == null) {
+                status.accept("Pair with the dashboard before importing an image.");
+                return;
+            }
+            status.accept("Importing selected image?");
+            executor.execute(() -> {
+                try {
+                    String contentType = activity.getContentResolver().getType(uri);
+                    MediaItem item = api.uploadImage(activity.getContentResolver(), uri, fileName, contentType, stripMetadata);
+                    main.post(() -> {
+                        onPicked.accept(item);
+                        status.accept("Selected image added as a source.");
+                    });
+                } catch (Exception error) {
+                    main.post(() -> status.accept(message(error, "Could not import the selected image.")));
+                }
+            });
+        });
+    }
+    void interpret(
+        List<MediaItem> images, String mode, String currentPrompt, boolean combineSources,
+        Consumer<String> onPrompt, Consumer<String> onError, Runnable onFinished
+    ) {
         if (images.isEmpty()) {
-            status.accept("Add at least one source image first.");
+            completeInterpretation(onError, onFinished, "Add at least one source image first.");
             return;
         }
         if (usesMatrix.get()) {
             MatrixSdkRelayClient relay = matrixRelay.get();
             if (relay == null) {
-                status.accept("Configure the Matrix Internet connection before interpreting images.");
+                completeInterpretation(onError, onFinished, "Configure the Matrix Internet connection before interpreting images.");
                 return;
             }
             status.accept("Interpreting " + images.size() + " source image(s) through Matrixâ€¦");
             executor.execute(() -> {
                 try {
-                    String interpreted = relay.interpretImages(images, mode, currentPrompt);
+                    AtomicBoolean promptDelivered = new AtomicBoolean(false);
+                    String interpreted = relay.interpretImages(images, mode, currentPrompt, combineSources, prompt -> {
+                        promptDelivered.set(true);
+                        main.post(() -> onPrompt.accept(prompt));
+                    });
                     main.post(() -> {
-                        onPrompt.accept(interpreted);
+                        if (!promptDelivered.get()) onPrompt.accept(interpreted);
                         status.accept("Image interpretation added to the prompt.");
+                        onFinished.run();
                     });
                 } catch (Exception error) {
-                    main.post(() -> status.accept(message(error, "Matrix image interpretation failed.")));
+                    main.post(() -> completeInterpretation(onError, onFinished, message(error, "Matrix image interpretation failed.")));
                 }
             });
             return;
         }
         DashboardApi api = dashboardApi.get();
         if (api == null) {
-            status.accept("Image interpretation requires a paired dashboard.");
+            completeInterpretation(onError, onFinished, "Image interpretation requires a paired dashboard.");
             return;
         }
         status.accept("Interpreting " + images.size() + " source image(s)…");
         executor.execute(() -> {
             try {
-                String interpreted = api.interpretImages(images, mode, currentPrompt);
+                String interpreted = api.interpretImages(images, mode, currentPrompt, combineSources);
                 main.post(() -> {
                     onPrompt.accept(interpreted);
                     status.accept("Image interpretation added to the prompt.");
+                    onFinished.run();
                 });
             } catch (Exception error) {
-                main.post(() -> status.accept(message(error, "Image interpretation failed.")));
+                main.post(() -> completeInterpretation(onError, onFinished, message(error, "Image interpretation failed.")));
             }
         });
+    }
+
+    private void completeInterpretation(Consumer<String> onError, Runnable onFinished, String message) {
+        status.accept(message);
+        onError.accept(message);
+        onFinished.run();
     }
 
     void improvePrompt(String prompt, String negativePrompt, String instructions, Consumer<String> onPrompt) {

@@ -96,21 +96,37 @@ class MatrixSdkRelayClient(
         workflowItem(execute("music", JSONObject().put("tags", tags).put("lyrics", lyrics).put("seconds", seconds)
             .put("allowUnencryptedMedia", config.allowUnencryptedMedia())))
 
-    fun interpretImages(images: List<MediaItem>, mode: String, currentPrompt: String): String {
+    fun interpretImages(
+        images: List<MediaItem>, mode: String, currentPrompt: String, combineSources: Boolean,
+        onPrompt: Consumer<String>? = null
+    ): String {
         require(images.isNotEmpty()) { "Add at least one source image first." }
         var interpreted = currentPrompt
-        for (image in images) {
+        val separatePrompts = mutableListOf<String>()
+        for ((index, image) in images.withIndex()) {
             val source = uploadSourceImage(Uri.parse(image.downloadUrl()), image.fileName())
             val payload = JSONObject()
-                .put("prompt", interpreted)
+                .put("prompt", if (combineSources) interpreted else currentPrompt)
                 .put("mode", mode)
                 .put("matrixSourceId", source.id)
-                .put("matrixSourceFileName", source.fileName)
+                .put("matrixSourceFileName", source.fileName).put("combineSources", combineSources)
                 .put("allowUnencryptedMedia", config.allowUnencryptedMedia())
-            interpreted = execute("image-interpret", payload).optString("text").trim()
-            require(interpreted.isNotBlank()) { "Matrix image interpretation returned an empty prompt." }
+            val result = execute("image-interpret", payload)
+            val resultText = result.optString("text").trim()
+            if (resultText.isNotBlank() && resultText != interpreted) {
+                if (combineSources) {
+                    interpreted = resultText
+                    onPrompt?.accept(interpreted)
+                } else {
+                    separatePrompts += "Source ${index + 1}: $resultText"
+                    onPrompt?.accept(separatePrompts.joinToString("\n"))
+                }
+            }
+            require((if (combineSources) interpreted else separatePrompts.joinToString()).isNotBlank()) {
+                "Matrix image interpretation returned an empty prompt."
+            }
         }
-        return interpreted
+        return if (combineSources) interpreted else separatePrompts.joinToString("\n")
     }
 
     fun improveImagePrompt(prompt: String, negativePrompt: String, instructions: String): String {
@@ -290,7 +306,8 @@ class MatrixSdkRelayClient(
     private fun execute(
         action: String,
         payload: JSONObject,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        onPrompt: Consumer<String>? = null
     ): JSONObject = withSession { session ->
         val requestId = createRequestId()
         val result = CompletableDeferred<JSONObject>()
@@ -330,6 +347,7 @@ class MatrixSdkRelayClient(
                             // final send-state transition, so the reply is the stronger proof.
                             outboundDelivery.complete(Unit)
                             acknowledgement.complete(Unit)
+                            onPrompt?.accept(prompt)
                             if (!result.isCompleted) result.complete(JSONObject().put("text", prompt))
                         }
                         parseProgress(body, requestId)?.let { progress ->
@@ -379,7 +397,7 @@ class MatrixSdkRelayClient(
                             "with a separate bot access token; joining the bot account to the room is not enough."
                     )
                 }
-                withTimeout(WORKFLOW_TIMEOUT_MS) { result.await() }
+                awaitWorkflowCompletion(result)
             } finally {
                 send.close()
             }
@@ -387,6 +405,10 @@ class MatrixSdkRelayClient(
             listener.cancel()
         }
     }
+
+    // The dashboard owns ComfyUI execution. A relay request must wait for its
+    // terminal result rather than imposing a second, conflicting client deadline.
+    private suspend fun <T> awaitWorkflowCompletion(result: CompletableDeferred<T>): T = result.await()
 
     /**
      * Chat deliberately uses a human-readable Matrix command. Media workflows retain the
@@ -470,7 +492,7 @@ class MatrixSdkRelayClient(
                 } catch (_: TimeoutCancellationException) {
                     throw IllegalStateException("The Matrix message remained in the local send queue and never reached the homeserver.")
                 }
-                when (val response = withTimeout(WORKFLOW_TIMEOUT_MS) { reply.await() }) {
+                when (val response = awaitWorkflowCompletion(reply)) {
                     is ChatReply.Inline -> response.text
                     is ChatReply.Attachment -> String(
                         session.client.getMediaContent(response.attachment.source),
@@ -675,7 +697,6 @@ class MatrixSdkRelayClient(
         private const val SYNC_REQUEST_TIMEOUT_MS = 30_000L
         private const val OUTBOUND_DELIVERY_TIMEOUT_MS = 30_000L
         private const val RELAY_ACKNOWLEDGEMENT_TIMEOUT_MS = 30_000L
-        private const val WORKFLOW_TIMEOUT_MS = 15 * 60 * 1000L
         // This only gives the SDK enough time to replay its already-loaded timeline.
         // Keeping it short removes a fixed delay from every normal Matrix chat send.
         private const val PREEXISTING_REPLY_SNAPSHOT_MS = 40L

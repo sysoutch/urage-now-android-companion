@@ -13,6 +13,8 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.net.Uri;
 import android.os.Build;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -20,6 +22,7 @@ import java.util.concurrent.Future;
 import org.json.JSONObject;
 
 public final class WorkflowJobService extends JobService {
+import org.json.JSONArray;
     private static final String CHANNEL_ID = "workflow-jobs";
     // Matrix SDK state is a single persistent device store; serialize work to avoid
     // competing sync writers and to keep GPU-heavy dashboard generations orderly.
@@ -28,6 +31,7 @@ public final class WorkflowJobService extends JobService {
 
     @Override public boolean onStartJob(JobParameters parameters) {
         active.put(parameters.getJobId(), executor.submit(() -> run(parameters)));
+        notifyState(parameters.getJobId(), "URage queued", "Preparing workflow generation?", true);
         return true;
     }
 
@@ -68,6 +72,9 @@ public final class WorkflowJobService extends JobService {
         } finally {
             active.remove(parameters.getJobId());
             jobFinished(parameters, retry);
+            if (active.isEmpty()) {
+                releaseForegroundExecution();
+            }
         }
     }
 
@@ -133,6 +140,14 @@ public final class WorkflowJobService extends JobService {
 
     private DashboardApi.ImageWorkflowOptions imageOptions(JSONObject value) {
         return new DashboardApi.ImageWorkflowOptions(
+        List<MediaItem> sources = new ArrayList<>();
+        JSONArray rawSources = value.optJSONArray("sourceImages");
+        if (rawSources != null) for (int index = 0; index < rawSources.length(); index++) {
+            JSONObject source = rawSources.optJSONObject(index);
+            if (source == null) continue;
+            sources.add(new MediaItem(source.optString("id"), "image", source.optString("fileName"),
+                source.optString("fileName"), "", "", "", source.optString("source", "generated"), -1));
+        }
             value.optString("prompt"), value.optString("negativePrompt"),
             value.optInt("width", 1024), value.optInt("height", 1024),
             value.has("seed") ? value.optLong("seed") : null,
@@ -140,7 +155,8 @@ public final class WorkflowJobService extends JobService {
             value.has("cfg") ? value.optDouble("cfg") : null,
             value.optBoolean("autoPrompt", true),
             value.optString("imageId"), value.optString("imageFileName"),
-            value.optString("matrixSourceId"), value.optString("matrixSourceFileName")
+            value.optString("matrixSourceId"), value.optString("matrixSourceFileName"),
+            sources, value.optBoolean("retainSourceImages", false)
         );
     }
 
@@ -188,10 +204,23 @@ public final class WorkflowJobService extends JobService {
             }
         }
         if (ongoing) builder.setProgress(0, 0, true);
-        notifications.notify(id, builder.build());
+        android.app.Notification notification = builder.build();
+        if (ongoing) {
+            startForeground(id, notification);
+        } else {
+            notifications.notify(id, notification);
+        }
     }
 
     private PendingIntent generationPendingIntent(int id, MediaItem item) {
+    private void releaseForegroundExecution() {
+        if (Build.VERSION.SDK_INT >= 24) {
+            stopForeground(STOP_FOREGROUND_DETACH);
+        } else {
+            stopForeground(false);
+        }
+    }
+
         Intent intent = new Intent(this, MainActivity.class)
             .setAction("com.uragestudio.companion.OPEN_GENERATION")
             .setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -262,6 +291,9 @@ public final class WorkflowJobService extends JobService {
         Future<?> future = active.remove(parameters.getJobId());
         if (future != null) future.cancel(true);
         new WorkflowJobStore(this).update(parameters.getJobId(), "cancelled", "Cancelled before completion.");
+        if (active.isEmpty()) {
+            releaseForegroundExecution();
+        }
         return false;
     }
 

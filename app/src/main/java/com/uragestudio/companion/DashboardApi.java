@@ -1,4 +1,6 @@
 package com.uragestudio.companion;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 
 import android.content.ContentResolver;
 import android.net.Uri;
@@ -19,6 +21,10 @@ import java.io.InputStreamReader;
 import java.util.function.Consumer;
 
 public final class DashboardApi {
+    // ComfyUI workflows are server-owned and can legitimately outlast an Android
+    // request budget. Zero is HttpURLConnection's documented infinite read timeout.
+    // The server response, an explicit error, or cancellation owns completion.
+    private static final int WORKFLOW_READ_TIMEOUT_MS = 0;
     public record Pairing(String deviceId, String token) {}
     public record DashboardInfo(String name, int protocol, boolean secure) {}
     public record DashboardTheme(String theme, String updatedAt) {}
@@ -33,7 +39,8 @@ public final class DashboardApi {
         String prompt, String negativePrompt, int width, int height,
         Long seed, Integer steps, Double cfg, boolean autoPrompt,
         String imageId, String imageFileName,
-        String matrixSourceId, String matrixSourceFileName
+        String matrixSourceId, String matrixSourceFileName,
+        List<MediaItem> sourceImages, boolean retainSourceImages
     ) {}
     private final String baseUrl;
     private final String token;
@@ -147,6 +154,28 @@ public final class DashboardApi {
     public UploadSession createUpload(String kind, String fileName, String contentType, long totalSize) throws Exception {
         JSONObject body = new JSONObject()
             .put("kind", kind).put("fileName", fileName).put("contentType", contentType).put("totalSize", totalSize);
+
+    /** Re-encodes image pixels locally so EXIF/XMP metadata never leaves the device. */
+    public MediaItem uploadImage(ContentResolver resolver, Uri uri, String fileName, String contentType, boolean stripMetadata) throws Exception {
+        if (!stripMetadata) return upload(resolver, uri, "image", fileName, contentType);
+        Bitmap bitmap;
+        try (InputStream input = resolver.openInputStream(uri)) {
+            bitmap = input == null ? null : BitmapFactory.decodeStream(input);
+        }
+        if (bitmap == null) throw new IOException("The selected image could not be decoded for metadata removal.");
+        ByteArrayOutputStream pixels = new ByteArrayOutputStream();
+        try {
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, pixels)) {
+                throw new IOException("Could not re-encode the selected image.");
+            }
+        } finally {
+            bitmap.recycle();
+        }
+        String safeName = fileName == null ? "source.png" : fileName.replaceFirst("\\.[^.]+$", "") + ".png";
+        HttpURLConnection connection = open("POST", "/api/companion/media?kind=image", true);
+        connection.setRequestProperty("Content-Type", "image/png");
+        connection.setRequestProperty("X-File-Name", Uri.encode(safeName));
+        connection.setDoOutput(true);
         return uploadSession(requestJson("POST", "/api/companion/uploads", body.toString().getBytes(StandardCharsets.UTF_8), "application/json", true));
     }
 
@@ -224,16 +253,22 @@ public final class DashboardApi {
         if (options.cfg() != null) body.put("cfg", options.cfg());
         if (options.imageId() != null && !options.imageId().isBlank()) body.put("imageId", options.imageId());
         if (options.imageFileName() != null && !options.imageFileName().isBlank()) body.put("imageFileName", options.imageFileName());
+        JSONArray sources = new JSONArray();
+        for (MediaItem source : options.sourceImages() == null ? List.<MediaItem>of() : options.sourceImages()) {
+            if (source == null || source.id().isBlank() || source.fileName().isBlank()) continue;
+            sources.put(new JSONObject().put("id", source.id()).put("fileName", source.fileName()).put("source", source.source()));
+        }
+        if (sources.length() > 0) body.put("images", sources);
+        if (options.retainSourceImages()) body.put("retainSourceImages", true);
         return workflowItem(requestWorkflowJson("/api/companion/workflows/image", body).getJSONObject("item"));
     }
-
-    public String interpretImages(List<MediaItem> images, String mode, String prompt) throws Exception {
+    public String interpretImages(List<MediaItem> images, String mode, String prompt, boolean combineSources) throws Exception {
         JSONArray sources = new JSONArray();
         for (MediaItem image : images) {
-            sources.put(new JSONObject().put("id", image.id()).put("fileName", image.fileName()));
+            sources.put(new JSONObject().put("id", image.id()).put("fileName", image.fileName()).put("source", image.source()));
         }
         JSONObject body = new JSONObject()
-            .put("images", sources).put("mode", mode).put("prompt", prompt);
+            .put("images", sources).put("mode", mode).put("prompt", prompt).put("combineSources", combineSources);
         return requestWorkflowJson("/api/companion/workflows/image/interpret", body).getString("prompt");
     }
 
@@ -303,7 +338,7 @@ public final class DashboardApi {
 
     private JSONObject requestWorkflowJson(String path, JSONObject body) throws Exception {
         HttpURLConnection connection = open("POST", path, true);
-        connection.setReadTimeout(15 * 60 * 1000);
+        connection.setReadTimeout(WORKFLOW_READ_TIMEOUT_MS);
         connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", "application/json");
         try (OutputStream output = connection.getOutputStream()) {

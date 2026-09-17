@@ -18,6 +18,7 @@ final class WorkflowWorkspaceController {
     private final Model3dStudioController model3d;
     private final CameraCaptureController camera;
 
+    private final ImagePickerController imagePicker;
     WorkflowWorkspaceController(
         Activity activity, ExecutorService executor, Handler main,
         Supplier<DashboardApi> dashboardApi, Supplier<MatrixSdkRelayClient> matrixRelay,
@@ -26,7 +27,8 @@ final class WorkflowWorkspaceController {
     ) {
         chat = new ChatWorkspaceController(activity, executor, main, dashboardApi, matrixRelay, route, status);
         camera = new CameraCaptureController(activity);
-        support = new MediaStudioSupport(activity, executor, main, dashboardApi, matrixRelay, route, status, errors, refreshGallery, camera, generateModelFromImage);
+        imagePicker = new ImagePickerController(activity);
+        support = new MediaStudioSupport(activity, executor, main, dashboardApi, matrixRelay, route, status, errors, refreshGallery, camera, imagePicker, generateModelFromImage);
         image = new ImageStudioController(support);
         audioMusic = new AudioMusicStudioController(support);
         video = new VideoStudioController(support);
@@ -71,6 +73,7 @@ final class WorkflowWorkspaceController {
     boolean handleActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         if (camera.handleActivityResult(requestCode, resultCode)) return true;
         chat.handleAudioPickResult(requestCode, resultCode, data);
+        if (imagePicker.handleActivityResult(requestCode, resultCode, data)) return true;
         return false;
     }
 

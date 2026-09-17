@@ -34,10 +34,6 @@ final class ImageStudioController {
         EditText negativePrompt = support.input("Negative prompt (optional)");
         panel.addView(support.ui.field("Avoid", "Optional details the generated image should exclude.", negativePrompt), support.layout());
         EditText interpretationDirection = support.input("Optional direction for interpretation");
-        panel.addView(support.ui.field(
-            "Direction", "Optional guidance used only by Interpret Whole and Interpret Parts; it never changes image generation.",
-            interpretationDirection
-        ), support.layout());
         ImageStudioSourceController sources = new ImageStudioSourceController(support);
         sources.addTo(panel, prompt, negativePrompt, interpretationDirection);
         Spinner size = support.choice(List.of("512 × 512", "768 × 1344", "1344 × 768", "1024 × 1024"), 0);
@@ -74,7 +70,7 @@ final class ImageStudioController {
         support.bindImageQuickActions(result);
         Button generate = support.primaryButton("Generate image");
         generate.setOnClickListener(ignored ->
-            queue(prompt, negativePrompt, size, seed, steps, cfg, autoPrompt, result));
+            queue(prompt, negativePrompt, size, seed, steps, cfg, autoPrompt, sources, result));
         panel.addView(generate, support.layout());
         panel.addView(result, support.layout());
         panel.addView(support.jobsButton(), support.layout());
@@ -83,7 +79,7 @@ final class ImageStudioController {
 
     private void queue(
         EditText prompt, EditText negativePrompt, Spinner size, EditText seed,
-        EditText steps, EditText cfg, CheckBox autoPrompt, StudioWorkflowResultView result
+        EditText steps, EditText cfg, CheckBox autoPrompt, ImageStudioSourceController sources, StudioWorkflowResultView result
     ) {
         String value = prompt.getText().toString().trim();
         if (value.isEmpty()) {
@@ -102,22 +98,23 @@ final class ImageStudioController {
                     return;
                 }
                 prompt.setText(resolvedPrompt);
-                queueResolved(resolvedPrompt, negativeValue, selected, seed, steps, cfg, result);
+                queueResolved(resolvedPrompt, negativeValue, selected, seed, steps, cfg, sources, result);
             });
             return;
         }
-        queueResolved(value, negativeValue, selected, seed, steps, cfg, result);
+        queueResolved(value, negativeValue, selected, seed, steps, cfg, sources, result);
     }
 
     private void queueResolved(
         String prompt, String negativePrompt, int[] size, EditText seed,
-        EditText steps, EditText cfg, StudioWorkflowResultView result
+        EditText steps, EditText cfg, ImageStudioSourceController sources, StudioWorkflowResultView result
     ) {
         try {
             JSONObject job = new JSONObject()
                 .put("prompt", prompt).put("negativePrompt", negativePrompt)
                 .put("width", size[0]).put("height", size[1])
                 // The prompt has already been deliberately resolved above. Do
+            sources.appendGenerationOptions(job);
                 // not ask the generation endpoint to replace it a second time.
                 .put("autoPrompt", false);
             Long seedValue = support.optionalLong(seed);
