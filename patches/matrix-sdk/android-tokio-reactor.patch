@@ -1,0 +1,29 @@
+diff --git a/bindings/matrix-sdk-ffi/src/platform/mod.rs b/bindings/matrix-sdk-ffi/src/platform/mod.rs
+index 13d3ae6..97fa3be 100644
+--- a/bindings/matrix-sdk-ffi/src/platform/mod.rs
++++ b/bindings/matrix-sdk-ffi/src/platform/mod.rs
+@@ -695,7 +695,23 @@ pub fn init_platform(
+     }
+ 
+     #[cfg(target_os = "android")]
+-    android_platform::init();
++    {
++        // `rustls-platform-verifier` performs asynchronous Android trust-manager
++        // setup. Merely registering the async-compat builder above is lazy: it
++        // does not create or enter a Tokio runtime. Enter it before initializing
++        // the Android verifier so its JNI callback never runs without a reactor.
++        let runtime = crate::runtime::get_runtime_handle();
++        // `Handle::enter` only sets thread-local context. On Android the
++        // lazily-created async-compat runtime can still have no active reactor
++        // at that point, which makes rustls' hosted verifier fail while it
++        // initializes the TrustManager bridge. Drive a trivial future and run
++        // the verifier inside `block_on` so Tokio creates and owns the reactor
++        // for the entire native initialization call.
++        runtime.block_on(async {
++            tokio::task::yield_now().await;
++            android_platform::init();
++        });
++    }
+ 
+     Ok(())
+ }

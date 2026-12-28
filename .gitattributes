@@ -30,3 +30,5 @@ gradle/wrapper/gradle-wrapper.jar binary
 gradlew text eol=lf
 gradlew.bat text eol=crlf
 app/libs/matrix-sdk-android-tls-init.aar filter=lfs diff=lfs merge=lfs -text
+# Patches must keep their exact line endings.
+*.patch text eol=lf
